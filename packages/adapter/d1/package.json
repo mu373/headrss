@@ -12,6 +12,6 @@
     "@headrss/core": "workspace:*"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "^4.20260317.1"
+    "@cloudflare/workers-types": "^5.20260907.1"
   }
 }

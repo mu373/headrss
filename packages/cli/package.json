@@ -14,10 +14,10 @@
   },
   "dependencies": {
     "@headrss/core": "workspace:*",
-    "commander": "^14.0.3",
-    "p-limit": "^7.3.0"
+    "commander": "^15.0.0",
+    "p-limit": "^7.3.2"
   },
   "devDependencies": {
-    "@types/bun": "^1.3.11"
+    "@types/bun": "^1.4.1"
   }
 }
