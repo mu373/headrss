@@ -1,9 +1,9 @@
 import {
   type AuthProvider,
   type EntryStore,
+  GREADER_TOKEN_TTL,
   RATE_LIMIT_MAX_ATTEMPTS,
   RATE_LIMIT_WINDOW_SECONDS,
-  TOKEN_TTL,
 } from "@headrss/core";
 import type { Context, Hono, MiddlewareHandler } from "hono";
 
@@ -146,7 +146,7 @@ function createClientLoginHandler(
         appPasswordId: result.appPasswordId,
         passwordVersion: result.passwordVersion,
       },
-      TOKEN_TTL,
+      GREADER_TOKEN_TTL,
     );
 
     return c.text(`SID=${token}\nLSID=${token}\nAuth=${token}`);
