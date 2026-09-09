@@ -8,7 +8,7 @@ HeadRSS is built with these principles in mind:
 
 - **Decoupled**: feed fetching and sync are separate. The fetcher runs on your machine, the sync server on Cloudflare, connected only by HTTP.
 - **Extensible**: the fetch pipeline is open to customization (e.g. full-text extraction) without touching the sync server.
-- **Data ownership**: your subscriptions, read state, and content stay in your own database.
+- **Data ownership**: subscriptions and read state stay in D1; article bodies can be stored in your own R2 bucket.
 - **Client freedom**: you can use any Google Reader-compatible app (Reeder, NetNewsWire, etc.) on any platform.
 
 ## Features
@@ -27,7 +27,7 @@ HeadRSS is built with these principles in mind:
 
 HeadRSS consists of two components:
 
-- **Worker**: Cloudflare Workers + D1. Handles API requests and stores all data (feeds, items, users, read state).
+- **Worker**: Cloudflare Workers + D1, with optional R2 article-body storage. Handles API requests and sync state.
 - **CLI** (`headrss`): runs on your machine. Works as:
   - **Fetcher**: fetches RSS/Atom feeds on a cron schedule and pushes items to the Worker.
   - **Admin/user client**: manages users, feeds, subscriptions, folders, and OPML.

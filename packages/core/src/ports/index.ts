@@ -1,4 +1,5 @@
 export * from "./auth-provider.js";
+export * from "./content-store.js";
 export * from "./credential-store.js";
 export * from "./enricher.js";
 export * from "./entry-store.js";

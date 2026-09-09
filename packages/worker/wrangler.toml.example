@@ -15,3 +15,12 @@ binding = "DB"
 database_name = "headrss"
 database_id = "<your-d1-database-id>"  # run: wrangler d1 create headrss
 migrations_dir = "../adapter/d1/src/migrations"
+
+# Create with: wrangler r2 bucket create headrss-content
+[[r2_buckets]]
+binding = "CONTENT_BUCKET"
+bucket_name = "headrss-content"
+
+[vars]
+# Keep "dual" while backfilling and verifying R2, then change to "r2".
+CONTENT_STORAGE_MODE = "dual"

@@ -2,7 +2,7 @@
 
 HeadRSS is a self-hosted, headless RSS sync backend built on Cloudflare. It consists of three components:
 
-- **Cloudflare Worker**: stores data in D1 and serves Google Reader-compatible and native REST APIs to RSS clients.
+- **Cloudflare Worker**: stores metadata and sync state in D1, optionally stores article bodies in R2, and serves Google Reader-compatible and native REST APIs.
 - **CLI**: manages users, feeds, passwords, and subscriptions.
 - **Feed fetcher** (part of the CLI): periodically fetches RSS/Atom feeds and pushes parsed items into the Worker.
 
@@ -11,7 +11,7 @@ HeadRSS is a self-hosted, headless RSS sync backend built on Cloudflare. It cons
 | Layer | Technologies |
 |---|---|
 | Monorepo | pnpm workspaces, TypeScript (strict), Biome (lint + format), Vitest |
-| Worker | Cloudflare Workers, D1 (SQLite), Hono, @hono/zod-openapi, @hono/swagger-ui, Zod |
+| Worker | Cloudflare Workers, D1 (SQLite), R2, Hono, @hono/zod-openapi, @hono/swagger-ui, Zod |
 | Core | Zod, fast-xml-parser |
 | CLI | Bun runtime, Commander.js, p-limit |
 
@@ -245,6 +245,26 @@ HeadRSS is designed to run within Cloudflare's free tier where possible, though 
 | D1 rows read | 5M/day | Composite indexes, sparse `item_states`, keyset pagination. |
 | D1 rows written | 100k/day | Batch inserts (`INGEST_BATCH_SIZE = 40`), cursor model (mark-all-read = cursor update + override cleanup). |
 | D1 storage | 500 MB/DB | Retention purge via `headrss feed purge` (default 90 days, preserves starred). Content capped at 512 KB/item. |
+| R2 storage | 10 GB/month | Content-addressed article bodies avoid duplicate All/category copies. |
 | D1 row size | 2 MB max | Content <= 512 KB + summary <= 4 KB. Enforced at ingest. |
 | D1 queries/invocation | 50 | Chunk large ID lists, batch operations. |
 | D1 bound params | 100/query | Chunk entry-by-ID requests at ~90 IDs per batch (`ENTRIES_PER_BATCH_QUERY = 90`). |
+
+Unread counts are materialized per subscription in `subscription_stats`, so normal
+client polling scales with subscriptions and labels instead of all retained items.
+Maintenance purge deletes one bounded page per Worker request; the CLI follows
+`has_more` across separate requests.
+
+### External article content
+
+`CONTENT_STORAGE_MODE` controls the article-body rollout:
+
+| Mode | Write behavior | Read behavior |
+|---|---|---|
+| `d1` | Body remains in D1 | D1 only |
+| `dual` | Body is written to R2 and retained in D1 | R2 first, D1 fallback |
+| `r2` | Body is written to R2 and omitted from D1 | R2 first, D1 fallback for legacy rows |
+
+R2 keys are SHA-256 hashes of the UTF-8 body. D1 tracks reference counts, and
+purge places unreferenced keys in a retryable garbage-collection queue. State-only
+operations such as marking entries read explicitly skip R2 hydration.

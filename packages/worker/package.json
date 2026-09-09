@@ -12,6 +12,7 @@
     "@headrss/adapter-api": "workspace:*",
     "@headrss/adapter-d1": "workspace:*",
     "@headrss/adapter-greader": "workspace:*",
+    "@headrss/adapter-r2": "workspace:*",
     "@headrss/core": "workspace:*",
     "@hono/swagger-ui": "^0.6.1",
     "@hono/zod-openapi": "^1.6.3",

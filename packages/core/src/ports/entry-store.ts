@@ -144,8 +144,21 @@ export interface SubscriptionUnreadCount {
 
 export interface PurgeResult {
   deleted: number;
+  hasMore: boolean;
   skippedStarred: number;
   skippedUnreadOverride: number;
+}
+
+export interface ContentMigrationResult {
+  processed: number;
+  hasMore: boolean;
+}
+
+export interface DuplicateSubscriptionMigrationResult {
+  processed: number;
+  hasMore: boolean;
+  unmatched: number;
+  subscriptionRemoved: boolean;
 }
 
 export interface EntryStore {
@@ -229,6 +242,7 @@ export interface EntryStore {
   getEntriesByPublicIds(
     userId: number,
     publicIds: string[],
+    includeContent?: boolean,
   ): Promise<EntryView[]>;
   getEntriesByNumericIds(userId: number, ids: number[]): Promise<EntryView[]>;
   insertEntries(
@@ -278,6 +292,12 @@ export interface EntryStore {
 
   getUnreadCounts(userId: number): Promise<UnreadCount[]>;
   recountUnreadCounts(userId?: number): Promise<SubscriptionUnreadCount[]>;
+  backfillExternalContent(batchSize?: number): Promise<ContentMigrationResult>;
+  compactExternalContent(batchSize?: number): Promise<ContentMigrationResult>;
+  migrateDuplicateSubscription(
+    subscriptionId: number,
+    batchSize?: number,
+  ): Promise<DuplicateSubscriptionMigrationResult>;
   purgeItemsOlderThan(
     cutoffTimestamp: number,
     batchSize?: number,

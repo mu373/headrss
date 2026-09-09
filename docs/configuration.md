@@ -41,6 +41,19 @@ wrangler secret put ADMIN_API_KEY
 
 Wrangler will prompt for the value interactively. See `packages/worker/wrangler.toml.example` for the full Worker configuration template.
 
+## Worker Bindings and Variables
+
+| Name | Default | Description |
+|---|---|---|
+| `DB` | required | D1 database binding |
+| `CONTENT_BUCKET` | none | R2 bucket used for article bodies |
+| `CONTENT_STORAGE_MODE` | `d1` without R2, otherwise `dual` | `d1`, `dual`, or `r2` rollout mode |
+
+`dual` is the safe migration mode: new bodies are copied to R2 but retained in
+D1 for rollback. Change to `r2` only after `headrss admin content backfill`
+finishes successfully. D1 compaction is rejected unless the Worker is in `r2`
+mode.
+
 ---
 
 ## CLI Environment Variables

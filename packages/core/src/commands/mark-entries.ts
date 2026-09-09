@@ -82,7 +82,7 @@ async function loadEntriesByPublicIds(
   const entries: EntryView[] = [];
 
   for (const batch of chunkArray(publicIds, ENTRIES_PER_BATCH_QUERY)) {
-    entries.push(...(await store.getEntriesByPublicIds(userId, batch)));
+    entries.push(...(await store.getEntriesByPublicIds(userId, batch, false)));
   }
 
   return entries;

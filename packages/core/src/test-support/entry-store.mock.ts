@@ -644,6 +644,7 @@ export class InMemoryEntryStore {
   async getEntriesByPublicIds(
     userId: number,
     publicIds: string[],
+    _includeContent = true,
   ): Promise<EntryView[]> {
     this.getEntriesByPublicIdsBatchSizes.push(publicIds.length);
 
@@ -915,8 +916,37 @@ export class InMemoryEntryStore {
     throw new Error("Not implemented in test mock.");
   }
 
+  async backfillExternalContent(): Promise<{
+    processed: number;
+    hasMore: boolean;
+  }> {
+    return { processed: 0, hasMore: false };
+  }
+
+  async compactExternalContent(): Promise<{
+    processed: number;
+    hasMore: boolean;
+  }> {
+    return { processed: 0, hasMore: false };
+  }
+
+  async migrateDuplicateSubscription(): Promise<{
+    processed: number;
+    hasMore: boolean;
+    unmatched: number;
+    subscriptionRemoved: boolean;
+  }> {
+    return {
+      processed: 0,
+      hasMore: false,
+      unmatched: 0,
+      subscriptionRemoved: false,
+    };
+  }
+
   async purgeItemsOlderThan(): Promise<{
     deleted: number;
+    hasMore: boolean;
     skippedStarred: number;
     skippedUnreadOverride: number;
   }> {

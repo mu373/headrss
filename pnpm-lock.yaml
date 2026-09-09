@@ -69,6 +69,16 @@ importers:
         specifier: ^4.5.4
         version: 4.5.4
 
+  packages/adapter/r2:
+    dependencies:
+      '@headrss/core':
+        specifier: workspace:*
+        version: link:../../core
+    devDependencies:
+      '@cloudflare/workers-types':
+        specifier: ^5.20260907.1
+        version: 5.20260907.1
+
   packages/cli:
     dependencies:
       '@headrss/core':
@@ -105,6 +115,9 @@ importers:
       '@headrss/adapter-greader':
         specifier: workspace:*
         version: link:../adapter/greader
+      '@headrss/adapter-r2':
+        specifier: workspace:*
+        version: link:../adapter/r2
       '@headrss/core':
         specifier: workspace:*
         version: link:../core

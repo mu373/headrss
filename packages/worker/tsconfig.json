@@ -11,6 +11,7 @@
   "references": [
     { "path": "../core" },
     { "path": "../adapter/d1" },
+    { "path": "../adapter/r2" },
     { "path": "../adapter/greader" },
     { "path": "../adapter/api" }
   ]

@@ -7,7 +7,7 @@
 1. **Admin/user client:** a thin HTTP wrapper over the Worker's admin and native APIs for managing users, feeds, subscriptions, folders, and OPML.
 2. **Feed fetcher:** fetches RSS/Atom feeds, parses and enriches items, and pushes them to the Worker via the ingest API.
 
-Commands run one-shot: either interactively (subscription, folder, admin commands) or under cron (feed fetch, feed purge). All persistent state lives in D1; the only local state is an optional cached auth token.
+Commands run one-shot: either interactively (subscription, folder, admin commands) or under cron (feed fetch, feed purge). Metadata and sync state live in D1; article bodies can live in R2. The only local state is an optional cached auth token.
 
 ## Global Options
 
@@ -720,4 +720,33 @@ Exports subscriptions for the specified user as OPML XML via the admin API (`GET
 ```
 $ headrss admin opml export 1 -o ~/user1-feeds.opml
 $ headrss admin opml export 1 > user1-feeds.opml
+
+### admin content backfill
+
+Copies legacy D1 article bodies to the configured R2 bucket in bounded batches.
+The CLI follows maintenance pages until the backfill is complete.
+
+```text
+headrss admin content backfill
+```
+
+### admin content compact
+
+Removes D1 body copies that have an external content key. The Worker rejects this
+operation unless `CONTENT_STORAGE_MODE=r2`.
+
+```text
+headrss admin content compact
+```
+
+### admin content deduplicate-subscription
+
+Moves read overrides, stars, and item labels from a duplicate subscription to
+matching articles in the user's other subscriptions, then removes the duplicate.
+Matching uses article URL or GUID. If any source article has no match, the command
+reports `unmatched` and leaves the subscription in place.
+
+```text
+headrss admin content deduplicate-subscription <subscription-id>
+```
 ```

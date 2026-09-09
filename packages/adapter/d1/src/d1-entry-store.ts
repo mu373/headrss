@@ -2,7 +2,10 @@ import type {
   AppPassword,
   AppPasswordCreateInput,
   AppPasswordUpdateInput,
-  ContinuationToken,
+  ContentMigrationResult,
+  ContentReference,
+  ContentStore,
+  DuplicateSubscriptionMigrationResult,
   Entry,
   EntryInsertInput,
   EntryReference,
@@ -95,6 +98,9 @@ interface EntryRow {
   url: string | null;
   author: string | null;
   content: string | null;
+  content_key: string | null;
+  content_format: string | null;
+  content_length: number | null;
   summary: string | null;
   published_at: number;
   crawl_time_ms: number | null;
@@ -112,6 +118,14 @@ interface EntryReferenceRow {
   public_id: string;
   feed_id: number;
   published_at: number;
+}
+
+interface ExistingEntryIdentityRow {
+  id: number;
+  public_id: string;
+  feed_id: number;
+  guid: string;
+  content_key: string | null;
 }
 
 interface ItemStateRow {
@@ -153,6 +167,31 @@ interface CountRow {
   count: number;
 }
 
+interface ContentKeyRow {
+  content_key: string;
+}
+
+interface LegacyContentRow {
+  id: number;
+  content: string;
+}
+
+interface DuplicateMigrationRow {
+  source_item_id: number;
+  target_item_id: number;
+  user_id: number;
+  next_is_read: number | null;
+  next_is_starred: number;
+  next_starred_at: number | null;
+}
+
+export type ContentStorageMode = "d1" | "dual" | "r2";
+
+export interface D1EntryStoreOptions {
+  contentStore?: ContentStore;
+  contentStorageMode?: ContentStorageMode;
+}
+
 type StreamScope =
   | { kind: "feed"; feedUrl: string }
   | { kind: "reading-list" }
@@ -171,6 +210,7 @@ const STARRED_STREAM_ID = "user/-/state/com.google/starred";
 const READ_TAG_ID = "user/-/state/com.google/read";
 const LABEL_PREFIX = "user/-/label/";
 const FEED_PREFIX = "feed/";
+const CONTENT_GC_GRACE_SECONDS = 24 * 60 * 60;
 
 const nowSeconds = (): number => Math.floor(Date.now() / 1000);
 
@@ -180,6 +220,18 @@ const chunk = <T>(values: readonly T[], size: number): T[][] => {
     result.push(values.slice(index, index + size) as T[]);
   }
   return result;
+};
+
+const mapConcurrent = async <TInput, TOutput>(
+  values: readonly TInput[],
+  concurrency: number,
+  mapper: (value: TInput) => Promise<TOutput>,
+): Promise<TOutput[]> => {
+  const results: TOutput[] = [];
+  for (const group of chunk(values, concurrency)) {
+    results.push(...(await Promise.all(group.map(mapper))));
+  }
+  return results;
 };
 
 const placeholders = (count: number): string =>
@@ -288,9 +340,19 @@ const unreadConditionSql = `
 
 export class D1EntryStore implements EntryStore {
   readonly #db: D1Database;
+  readonly #contentStore: ContentStore | undefined;
+  readonly #contentStorageMode: ContentStorageMode;
 
-  public constructor(db: D1Database) {
+  public constructor(db: D1Database, options: D1EntryStoreOptions = {}) {
     this.#db = db;
+    this.#contentStore = options.contentStore;
+    this.#contentStorageMode = options.contentStorageMode ?? "d1";
+
+    if (this.#contentStorageMode !== "d1" && this.#contentStore === undefined) {
+      throw new Error(
+        `Content storage mode ${this.#contentStorageMode} requires a content store.`,
+      );
+    }
   }
 
   public async getUserById(id: number): Promise<User | null> {
@@ -600,8 +662,15 @@ export class D1EntryStore implements EntryStore {
           created_at,
           updated_at
         FROM feeds
-        WHERE next_fetch_at IS NULL
-           OR next_fetch_at <= ?
+        WHERE EXISTS (
+          SELECT 1
+          FROM subscriptions s
+          WHERE s.feed_id = feeds.id
+        )
+          AND (
+            next_fetch_at IS NULL
+            OR next_fetch_at <= ?
+          )
         ORDER BY next_fetch_at ASC, id ASC
         LIMIT ? OFFSET ?
       `,
@@ -1132,6 +1201,9 @@ export class D1EntryStore implements EntryStore {
           url,
           author,
           content,
+          content_key,
+          content_format,
+          content_length,
           summary,
           published_at,
           crawl_time_ms,
@@ -1141,7 +1213,11 @@ export class D1EntryStore implements EntryStore {
       `,
       [id],
     );
-    return row ? mapEntry(row) : null;
+    if (row === null) {
+      return null;
+    }
+    const contentByKey = await this.#loadExternalContent([row]);
+    return this.#mapHydratedEntry(row, contentByKey);
   }
 
   public async getEntryByPublicId(publicId: string): Promise<Entry | null> {
@@ -1156,6 +1232,9 @@ export class D1EntryStore implements EntryStore {
           url,
           author,
           content,
+          content_key,
+          content_format,
+          content_length,
           summary,
           published_at,
           crawl_time_ms,
@@ -1165,7 +1244,11 @@ export class D1EntryStore implements EntryStore {
       `,
       [publicId],
     );
-    return row ? mapEntry(row) : null;
+    if (row === null) {
+      return null;
+    }
+    const contentByKey = await this.#loadExternalContent([row]);
+    return this.#mapHydratedEntry(row, contentByKey);
   }
 
   public async listEntryIds(
@@ -1219,6 +1302,9 @@ export class D1EntryStore implements EntryStore {
           i.url,
           i.author,
           i.content,
+          i.content_key,
+          i.content_format,
+          i.content_length,
           i.summary,
           i.published_at,
           i.crawl_time_ms,
@@ -1230,13 +1316,14 @@ export class D1EntryStore implements EntryStore {
     );
     const rows = await this.#all<EntryListRow>(sql, params);
     const pageRows = rows.slice(0, filter.count);
+    const contentByKey = await this.#loadExternalContent(pageRows);
     const labelsByItemId = await this.#labelsByItemIds(
       userId,
       pageRows.map((row) => row.id),
     );
     const result: PaginatedResult<EntryView> = {
       items: pageRows.map((row) => ({
-        ...mapEntry(row),
+        ...this.#mapHydratedEntry(row, contentByKey),
         state: {
           isRead: row.resolved_is_read === 1,
           isStarred: (row.is_starred ?? 0) === 1,
@@ -1262,6 +1349,7 @@ export class D1EntryStore implements EntryStore {
   public async getEntriesByPublicIds(
     userId: number,
     publicIds: string[],
+    includeContent = true,
   ): Promise<EntryView[]> {
     if (publicIds.length === 0) {
       return [];
@@ -1283,6 +1371,9 @@ export class D1EntryStore implements EntryStore {
             i.url,
             i.author,
             i.content,
+            i.content_key,
+            i.content_format,
+            i.content_length,
             i.summary,
             i.published_at,
             i.crawl_time_ms,
@@ -1317,11 +1408,14 @@ export class D1EntryStore implements EntryStore {
       userId,
       rows.map((row) => row.id),
     );
+    const contentByKey = includeContent
+      ? await this.#loadExternalContent(rows)
+      : new Map<string, string>();
     const rowMap = new Map(
       rows.map((row) => [
         row.public_id,
         {
-          ...mapEntry(row),
+          ...this.#mapHydratedEntry(row, contentByKey),
           state: {
             isRead: row.resolved_is_read === 1,
             isStarred: (row.is_starred ?? 0) === 1,
@@ -1361,6 +1455,9 @@ export class D1EntryStore implements EntryStore {
             i.url,
             i.author,
             i.content,
+            i.content_key,
+            i.content_format,
+            i.content_length,
             i.summary,
             i.published_at,
             i.crawl_time_ms,
@@ -1395,11 +1492,12 @@ export class D1EntryStore implements EntryStore {
       userId,
       rows.map((row) => row.id),
     );
+    const contentByKey = await this.#loadExternalContent(rows);
     const rowMap = new Map(
       rows.map((row) => [
         row.id,
         {
-          ...mapEntry(row),
+          ...this.#mapHydratedEntry(row, contentByKey),
           state: {
             isRead: row.resolved_is_read === 1,
             isStarred: (row.is_starred ?? 0) === 1,
@@ -1425,9 +1523,113 @@ export class D1EntryStore implements EntryStore {
     let inserted = 0;
 
     for (const group of chunk(entries, INGEST_BATCH_SIZE)) {
-      const statements = group.map((entry) =>
-        this.#db
-          .prepare(
+      const uniqueEntries: EntryInsertInput[] = [];
+      const seenPublicIds = new Set<string>();
+      const seenFeedGuids = new Set<string>();
+      for (const entry of group) {
+        const feedGuid = `${entry.feedId}\0${entry.guid}`;
+        if (
+          seenPublicIds.has(entry.publicId) ||
+          seenFeedGuids.has(feedGuid)
+        ) {
+          continue;
+        }
+        seenPublicIds.add(entry.publicId);
+        seenFeedGuids.add(feedGuid);
+        uniqueEntries.push(entry);
+      }
+
+      const existingByPublicId = await this.#all<ExistingEntryIdentityRow>(
+        `
+          SELECT id, public_id, feed_id, guid, content_key
+          FROM items
+          WHERE public_id IN (${placeholders(uniqueEntries.length)})
+        `,
+        uniqueEntries.map((entry) => entry.publicId),
+      );
+      const existingByFeedGuid = await this.#all<ExistingEntryIdentityRow>(
+        `
+          SELECT id, public_id, feed_id, guid, content_key
+          FROM items
+          WHERE ${uniqueEntries.map(() => "(feed_id = ? AND guid = ?)").join(" OR ")}
+        `,
+        uniqueEntries.flatMap((entry) => [entry.feedId, entry.guid]),
+      );
+      const existingByPublicIdMap = new Map(
+        existingByPublicId.map((entry) => [entry.public_id, entry] as const),
+      );
+      const existingByFeedGuidMap = new Map(
+        existingByFeedGuid.map(
+          (entry) => [`${entry.feed_id}\0${entry.guid}`, entry] as const,
+        ),
+      );
+      const refreshItemIds = new Map<string, number>();
+      const pendingEntries = uniqueEntries.filter((entry) => {
+        const existing =
+          existingByPublicIdMap.get(entry.publicId) ??
+          existingByFeedGuidMap.get(`${entry.feedId}\0${entry.guid}`);
+        if (existing === undefined) {
+          return true;
+        }
+        if (
+          this.#contentStore !== undefined &&
+          this.#contentStorageMode !== "d1" &&
+          existing.content_key === null &&
+          entry.content !== null &&
+          entry.content !== undefined
+        ) {
+          refreshItemIds.set(entry.publicId, existing.id);
+          return true;
+        }
+        return false;
+      });
+
+      if (pendingEntries.length === 0) {
+        continue;
+      }
+
+      const externalContent = await this.#storeExternalContent(pendingEntries);
+      const operations = pendingEntries.map((entry) => {
+        const contentReference = externalContent.get(entry.publicId);
+        const refreshItemId = refreshItemIds.get(entry.publicId);
+        if (refreshItemId !== undefined) {
+          return {
+            isInsert: false,
+            statement: this.#db
+              .prepare(
+                `
+                  UPDATE items
+                  SET
+                    title = ?,
+                    url = ?,
+                    author = ?,
+                    content = ?,
+                    content_key = ?,
+                    content_format = ?,
+                    content_length = ?,
+                    summary = ?,
+                    crawl_time_ms = ?
+                  WHERE id = ? AND content_key IS NULL
+                `,
+              )
+              .bind(
+                entry.title ?? null,
+                entry.url ?? null,
+                entry.author ?? null,
+                this.#contentStorageMode === "r2" ? null : (entry.content ?? null),
+                contentReference?.key ?? null,
+                contentReference?.format ?? null,
+                contentReference?.length ?? null,
+                entry.summary ?? null,
+                entry.crawlTimeMs ?? null,
+                refreshItemId,
+              ),
+          };
+        }
+
+        return {
+          isInsert: true,
+          statement: this.#db.prepare(
             `
               INSERT INTO items (
                 public_id,
@@ -1437,32 +1639,46 @@ export class D1EntryStore implements EntryStore {
                 url,
                 author,
                 content,
+                content_key,
+                content_format,
+                content_length,
                 summary,
                 published_at,
                 crawl_time_ms,
                 created_at
               )
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
               ON CONFLICT(feed_id, guid) DO NOTHING
             `,
-          )
-          .bind(
+          ).bind(
             entry.publicId,
             entry.feedId,
             entry.guid,
             entry.title ?? null,
             entry.url ?? null,
             entry.author ?? null,
-            entry.content ?? null,
+            this.#contentStorageMode === "r2" && contentReference !== undefined
+              ? null
+              : (entry.content ?? null),
+            contentReference?.key ?? null,
+            contentReference?.format ?? null,
+            contentReference?.length ?? null,
             entry.summary ?? null,
             entry.publishedAt,
             entry.crawlTimeMs ?? null,
             entry.createdAt ?? nowSeconds(),
           ),
+        };
+      });
+      const results = await this.#db.batch(
+        operations.map((operation) => operation.statement),
       );
-      const results = await this.#db.batch(statements);
       inserted += results.reduce(
-        (total, result) => total + (result.meta.changes > 0 ? 1 : 0),
+        (total, result, index) =>
+          total +
+          (operations[index]?.isInsert === true && result.meta.changes > 0
+            ? 1
+            : 0),
         0,
       );
     }
@@ -1475,6 +1691,7 @@ export class D1EntryStore implements EntryStore {
 
   public async deleteEntry(id: number): Promise<boolean> {
     const result = await this.#run("DELETE FROM items WHERE id = ?", [id]);
+    await this.#drainContentGcQueue();
     return result.meta.changes > 0;
   }
 
@@ -1511,6 +1728,9 @@ export class D1EntryStore implements EntryStore {
           url,
           author,
           content,
+          content_key,
+          content_format,
+          content_length,
           summary,
           published_at,
           crawl_time_ms,
@@ -1522,7 +1742,8 @@ export class D1EntryStore implements EntryStore {
       `,
       [feedId, params.limit, params.offset ?? 0],
     );
-    return rows.map(mapEntry);
+    const contentByKey = await this.#loadExternalContent(rows);
+    return rows.map((row) => this.#mapHydratedEntry(row, contentByKey));
   }
 
   public async cleanStaleOverrides(
@@ -1763,17 +1984,13 @@ export class D1EntryStore implements EntryStore {
       `
         SELECT
           ('feed/' || f.url) AS stream_id,
-          COUNT(*) AS unread_count,
-          MAX(i.published_at) AS newest_published_at
+          stats.unread_count,
+          stats.newest_published_at
         FROM subscriptions s
         JOIN feeds f ON f.id = s.feed_id
-        JOIN items i ON i.feed_id = s.feed_id
-        LEFT JOIN item_states st
-          ON st.item_id = i.id
-         AND st.user_id = s.user_id
+        JOIN subscription_stats stats ON stats.subscription_id = s.id
         WHERE s.user_id = ?
-          AND ${unreadConditionSql}
-        GROUP BY s.id, f.url
+          AND stats.unread_count > 0
         ORDER BY f.url ASC
       `,
       [userId],
@@ -1782,20 +1999,17 @@ export class D1EntryStore implements EntryStore {
       `
         SELECT
           (? || l.name) AS stream_id,
-          COUNT(*) AS unread_count,
-          MAX(i.published_at) AS newest_published_at
+          SUM(stats.unread_count) AS unread_count,
+          MAX(stats.newest_published_at) AS newest_published_at
         FROM labels l
         JOIN subscription_labels sl ON sl.label_id = l.id
         JOIN subscriptions s
           ON s.id = sl.subscription_id
          AND s.user_id = l.user_id
-        JOIN items i ON i.feed_id = s.feed_id
-        LEFT JOIN item_states st
-          ON st.item_id = i.id
-         AND st.user_id = s.user_id
+        JOIN subscription_stats stats ON stats.subscription_id = s.id
         WHERE l.user_id = ?
-          AND ${unreadConditionSql}
         GROUP BY l.id, l.name
+        HAVING SUM(stats.unread_count) > 0
         ORDER BY l.name ASC
       `,
       [LABEL_PREFIX, userId],
@@ -1841,27 +2055,47 @@ export class D1EntryStore implements EntryStore {
   public async recountUnreadCounts(
     userId?: number,
   ): Promise<SubscriptionUnreadCount[]> {
+    await this.#run(
+      `
+        UPDATE subscription_stats
+        SET
+          unread_count = (
+            SELECT COUNT(*)
+            FROM subscriptions s
+            JOIN items i ON i.feed_id = s.feed_id
+            LEFT JOIN item_states st
+              ON st.item_id = i.id
+             AND st.user_id = s.user_id
+            WHERE s.id = subscription_stats.subscription_id
+              AND ${unreadConditionSql}
+          ),
+          newest_published_at = (
+            SELECT MAX(i.published_at)
+            FROM subscriptions s
+            JOIN items i ON i.feed_id = s.feed_id
+            LEFT JOIN item_states st
+              ON st.item_id = i.id
+             AND st.user_id = s.user_id
+            WHERE s.id = subscription_stats.subscription_id
+              AND ${unreadConditionSql}
+          ),
+          updated_at = ?
+        WHERE ? IS NULL
+           OR subscription_id IN (
+             SELECT id FROM subscriptions WHERE user_id = ?
+           )
+      `,
+      [nowSeconds(), userId ?? null, userId ?? null],
+    );
+
     const rows = await this.#all<SubscriptionUnreadRow>(
       `
         SELECT
           s.id AS subscription_id,
-          COALESCE(
-            SUM(
-              CASE
-                WHEN i.id IS NOT NULL AND ${unreadConditionSql}
-                  THEN 1
-                ELSE 0
-              END
-            ),
-            0
-          ) AS unread_count
+          stats.unread_count
         FROM subscriptions s
-        LEFT JOIN items i ON i.feed_id = s.feed_id
-        LEFT JOIN item_states st
-          ON st.item_id = i.id
-         AND st.user_id = s.user_id
+        JOIN subscription_stats stats ON stats.subscription_id = s.id
         WHERE (? IS NULL OR s.user_id = ?)
-        GROUP BY s.id
         ORDER BY s.id ASC
       `,
       [userId ?? null, userId ?? null],
@@ -1873,6 +2107,306 @@ export class D1EntryStore implements EntryStore {
     }));
   }
 
+  public async backfillExternalContent(
+    batchSize = 10,
+  ): Promise<ContentMigrationResult> {
+    if (this.#contentStore === undefined) {
+      throw new Error("Content backfill requires a configured content store.");
+    }
+
+    const effectiveBatchSize = Math.max(1, Math.min(batchSize, 20));
+    const rows = await this.#all<LegacyContentRow>(
+      `
+        SELECT id, content
+        FROM items
+        WHERE content IS NOT NULL
+          AND content_key IS NULL
+        ORDER BY id ASC
+        LIMIT ?
+      `,
+      [effectiveBatchSize + 1],
+    );
+    const page = rows.slice(0, effectiveBatchSize);
+    const stored = await mapConcurrent(page, 6, async (row) => ({
+      id: row.id,
+      reference: await this.#contentStore?.put(row.content),
+    }));
+    const statements = stored.flatMap(({ id, reference }) =>
+      reference === undefined
+        ? []
+        : [
+            this.#db
+              .prepare(
+                `
+                  UPDATE items
+                  SET
+                    content_key = ?,
+                    content_format = ?,
+                    content_length = ?
+                  WHERE id = ? AND content_key IS NULL
+                `,
+              )
+              .bind(reference.key, reference.format, reference.length, id),
+          ],
+    );
+    const results =
+      statements.length === 0 ? [] : await this.#db.batch(statements);
+    const processed = results.reduce(
+      (total, result) => total + result.meta.changes,
+      0,
+    );
+
+    return { processed, hasMore: rows.length > effectiveBatchSize };
+  }
+
+  public async compactExternalContent(
+    batchSize = PURGE_BATCH_SIZE,
+  ): Promise<ContentMigrationResult> {
+    if (this.#contentStorageMode !== "r2") {
+      throw new Error(
+        "Content compaction is only allowed in r2 content storage mode.",
+      );
+    }
+
+    const effectiveBatchSize = Math.max(
+      1,
+      Math.min(batchSize, PURGE_BATCH_SIZE),
+    );
+    const rows = await this.#all<IdRow>(
+      `
+        SELECT id
+        FROM items
+        WHERE content IS NOT NULL
+          AND content_key IS NOT NULL
+        ORDER BY id ASC
+        LIMIT ?
+      `,
+      [effectiveBatchSize + 1],
+    );
+    const page = rows.slice(0, effectiveBatchSize);
+    let processed = 0;
+    for (const group of chunk(page, D1_MAX_BOUND_PARAMS)) {
+      const result = await this.#run(
+        `UPDATE items SET content = NULL WHERE id IN (${placeholders(group.length)})`,
+        group.map((row) => row.id),
+      );
+      processed += result.meta.changes;
+    }
+
+    return { processed, hasMore: rows.length > effectiveBatchSize };
+  }
+
+  public async migrateDuplicateSubscription(
+    subscriptionId: number,
+    batchSize = 10,
+  ): Promise<DuplicateSubscriptionMigrationResult> {
+    const subscription = await this.getSubscriptionById(subscriptionId);
+    if (subscription === null) {
+      return {
+        processed: 0,
+        hasMore: false,
+        unmatched: 0,
+        subscriptionRemoved: false,
+      };
+    }
+
+    const effectiveBatchSize = Math.max(1, Math.min(batchSize, 10));
+    const rows = await this.#all<DuplicateMigrationRow>(
+      `
+        WITH matched AS (
+          SELECT
+            source_item.id AS source_item_id,
+            source_subscription.user_id,
+            source_subscription.read_cursor_item_id AS source_cursor,
+            (
+              SELECT MIN(target_item.id)
+              FROM items target_item
+              JOIN subscriptions target_subscription
+                ON target_subscription.feed_id = target_item.feed_id
+               AND target_subscription.user_id = source_subscription.user_id
+               AND target_subscription.id <> source_subscription.id
+              WHERE (
+                (source_item.url IS NOT NULL AND target_item.url = source_item.url)
+                OR target_item.guid = source_item.guid
+              )
+            ) AS target_item_id
+          FROM subscriptions source_subscription
+          JOIN items source_item
+            ON source_item.feed_id = source_subscription.feed_id
+          WHERE source_subscription.id = ?
+        ),
+        resolved AS (
+          SELECT
+            matched.source_item_id,
+            matched.target_item_id,
+            matched.user_id,
+            CASE
+              WHEN source_state.is_read IS NOT NULL THEN source_state.is_read
+              WHEN matched.source_item_id <= COALESCE(matched.source_cursor, 0) THEN 1
+              ELSE 0
+            END AS source_is_read,
+            CASE
+              WHEN target_state.is_read IS NOT NULL THEN target_state.is_read
+              WHEN target_item.id <= COALESCE(target_subscription.read_cursor_item_id, 0) THEN 1
+              ELSE 0
+            END AS target_is_read,
+            CASE
+              WHEN target_item.id <= COALESCE(target_subscription.read_cursor_item_id, 0) THEN 1
+              ELSE 0
+            END AS target_default_is_read,
+            MAX(
+              COALESCE(source_state.is_starred, 0),
+              COALESCE(target_state.is_starred, 0)
+            ) AS next_is_starred,
+            CASE
+              WHEN COALESCE(source_state.starred_at, 0) >= COALESCE(target_state.starred_at, 0)
+                THEN source_state.starred_at
+              ELSE target_state.starred_at
+            END AS next_starred_at,
+            source_state.item_id IS NOT NULL AS has_source_state,
+            EXISTS (
+              SELECT 1
+              FROM item_labels source_label
+              WHERE source_label.user_id = matched.user_id
+                AND source_label.item_id = matched.source_item_id
+            ) AS has_source_labels
+          FROM matched
+          JOIN items target_item ON target_item.id = matched.target_item_id
+          JOIN subscriptions target_subscription
+            ON target_subscription.feed_id = target_item.feed_id
+           AND target_subscription.user_id = matched.user_id
+          LEFT JOIN item_states source_state
+            ON source_state.item_id = matched.source_item_id
+           AND source_state.user_id = matched.user_id
+          LEFT JOIN item_states target_state
+            ON target_state.item_id = target_item.id
+           AND target_state.user_id = matched.user_id
+        )
+        SELECT
+          source_item_id,
+          target_item_id,
+          user_id,
+          CASE
+            WHEN source_is_read = target_default_is_read THEN NULL
+            ELSE source_is_read
+          END AS next_is_read,
+          next_is_starred,
+          next_starred_at
+        FROM resolved
+        WHERE has_source_state
+           OR has_source_labels
+           OR source_is_read <> target_is_read
+        ORDER BY source_item_id ASC
+        LIMIT ?
+      `,
+      [subscriptionId, effectiveBatchSize],
+    );
+
+    if (rows.length > 0) {
+      const statements = rows.flatMap((row) => {
+        const targetState =
+          row.next_is_read === null && row.next_is_starred === 0
+            ? this.#db
+                .prepare(
+                  "DELETE FROM item_states WHERE user_id = ? AND item_id = ?",
+                )
+                .bind(row.user_id, row.target_item_id)
+            : this.#db
+                .prepare(
+                  `
+                    INSERT INTO item_states (
+                      item_id, user_id, is_read, is_starred, starred_at
+                    )
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(item_id, user_id) DO UPDATE SET
+                      is_read = excluded.is_read,
+                      is_starred = excluded.is_starred,
+                      starred_at = excluded.starred_at
+                  `,
+                )
+                .bind(
+                  row.target_item_id,
+                  row.user_id,
+                  row.next_is_read,
+                  row.next_is_starred,
+                  row.next_is_starred === 1 ? row.next_starred_at : null,
+                );
+
+        return [
+          targetState,
+          this.#db
+            .prepare(
+              `
+                INSERT OR IGNORE INTO item_labels (user_id, item_id, label_id)
+                SELECT user_id, ?, label_id
+                FROM item_labels
+                WHERE user_id = ? AND item_id = ?
+              `,
+            )
+            .bind(row.target_item_id, row.user_id, row.source_item_id),
+          this.#db
+            .prepare(
+              "DELETE FROM item_labels WHERE user_id = ? AND item_id = ?",
+            )
+            .bind(row.user_id, row.source_item_id),
+          this.#db
+            .prepare(
+              "DELETE FROM item_states WHERE user_id = ? AND item_id = ?",
+            )
+            .bind(row.user_id, row.source_item_id),
+        ];
+      });
+      await this.#db.batch(statements);
+
+      return {
+        processed: rows.length,
+        hasMore: true,
+        unmatched: 0,
+        subscriptionRemoved: false,
+      };
+    }
+
+    const unmatchedRow = await this.#first<CountRow>(
+      `
+        SELECT COUNT(*) AS count
+        FROM subscriptions source_subscription
+        JOIN items source_item
+          ON source_item.feed_id = source_subscription.feed_id
+        WHERE source_subscription.id = ?
+          AND NOT EXISTS (
+            SELECT 1
+            FROM items target_item
+            JOIN subscriptions target_subscription
+              ON target_subscription.feed_id = target_item.feed_id
+             AND target_subscription.user_id = source_subscription.user_id
+             AND target_subscription.id <> source_subscription.id
+            WHERE (
+              (source_item.url IS NOT NULL AND target_item.url = source_item.url)
+              OR target_item.guid = source_item.guid
+            )
+          )
+      `,
+      [subscriptionId],
+    );
+    const unmatched = unmatchedRow?.count ?? 0;
+    if (unmatched > 0) {
+      return {
+        processed: 0,
+        hasMore: false,
+        unmatched,
+        subscriptionRemoved: false,
+      };
+    }
+
+    const subscriptionRemoved = await this.deleteSubscription(subscriptionId);
+    return {
+      processed: 0,
+      hasMore: false,
+      unmatched: 0,
+      subscriptionRemoved,
+    };
+  }
+
   public async purgeItemsOlderThan(
     cutoffTimestamp: number,
     batchSize = PURGE_BATCH_SIZE,
@@ -1881,45 +2415,21 @@ export class D1EntryStore implements EntryStore {
       1,
       Math.min(batchSize, PURGE_BATCH_SIZE),
     );
-    const starredRow = await this.#first<CountRow>(
+    const deleteResult = await this.#run(
       `
-        SELECT COUNT(DISTINCT i.id) AS count
-        FROM items i
-        JOIN item_states st ON st.item_id = i.id
-        WHERE i.published_at < ?
-          AND st.is_starred = 1
-      `,
-      [cutoffTimestamp],
-    );
-    const unreadOverrideRow = await this.#first<CountRow>(
-      `
-        SELECT COUNT(DISTINCT i.id) AS count
-        FROM items i
-        JOIN item_states st ON st.item_id = i.id
-        WHERE i.published_at < ?
-          AND st.is_read = 0
-          AND NOT EXISTS (
-            SELECT 1
-            FROM item_states starred
-            WHERE starred.item_id = i.id
-              AND starred.is_starred = 1
-          )
-      `,
-      [cutoffTimestamp],
-    );
-
-    let deleted = 0;
-
-    for (;;) {
-      const candidateRows = await this.#all<IdRow>(
-        `
+        DELETE FROM items
+        WHERE id IN (
           SELECT i.id
           FROM items i
           WHERE i.published_at < ?
-            AND i.id NOT IN (
-              SELECT item_id
-              FROM item_states
-              WHERE is_starred = 1 OR is_read = 0
+            AND NOT EXISTS (
+              SELECT 1
+              FROM item_states protected_state
+              WHERE protected_state.item_id = i.id
+                AND (
+                  protected_state.is_starred = 1
+                  OR protected_state.is_read = 0
+                )
             )
             AND NOT EXISTS (
               SELECT 1
@@ -1927,32 +2437,54 @@ export class D1EntryStore implements EntryStore {
               WHERE s.feed_id = i.feed_id
                 AND i.id > COALESCE(s.read_cursor_item_id, 0)
             )
+          ORDER BY i.published_at ASC, i.id ASC
           LIMIT ?
+        )
+      `,
+      [cutoffTimestamp, effectiveBatchSize],
+    );
+    const deleted = deleteResult.meta.changes;
+    const hasMore = deleted === effectiveBatchSize;
+    await this.#drainContentGcQueue();
+
+    let skippedStarred = 0;
+    let skippedUnreadOverride = 0;
+    if (!hasMore) {
+      const starredRow = await this.#first<CountRow>(
+        `
+          SELECT COUNT(DISTINCT i.id) AS count
+          FROM items i
+          JOIN item_states st ON st.item_id = i.id
+          WHERE i.published_at < ?
+            AND st.is_starred = 1
         `,
-        [cutoffTimestamp, effectiveBatchSize],
+        [cutoffTimestamp],
       );
-
-      if (candidateRows.length === 0) {
-        break;
-      }
-
-      const statements = candidateRows.flatMap((row) => [
-        this.#db
-          .prepare("DELETE FROM item_labels WHERE item_id = ?")
-          .bind(row.id),
-        this.#db
-          .prepare("DELETE FROM item_states WHERE item_id = ?")
-          .bind(row.id),
-        this.#db.prepare("DELETE FROM items WHERE id = ?").bind(row.id),
-      ]);
-      await this.#db.batch(statements);
-      deleted += candidateRows.length;
+      const unreadOverrideRow = await this.#first<CountRow>(
+        `
+          SELECT COUNT(DISTINCT i.id) AS count
+          FROM items i
+          JOIN item_states st ON st.item_id = i.id
+          WHERE i.published_at < ?
+            AND st.is_read = 0
+            AND NOT EXISTS (
+              SELECT 1
+              FROM item_states starred
+              WHERE starred.item_id = i.id
+                AND starred.is_starred = 1
+            )
+        `,
+        [cutoffTimestamp],
+      );
+      skippedStarred = starredRow?.count ?? 0;
+      skippedUnreadOverride = unreadOverrideRow?.count ?? 0;
     }
 
     return {
       deleted,
-      skippedStarred: starredRow?.count ?? 0,
-      skippedUnreadOverride: unreadOverrideRow?.count ?? 0,
+      hasMore,
+      skippedStarred,
+      skippedUnreadOverride,
     };
   }
 
@@ -2018,6 +2550,114 @@ export class D1EntryStore implements EntryStore {
     return result.meta.changes;
   }
 
+  async #storeExternalContent(
+    entries: readonly EntryInsertInput[],
+  ): Promise<Map<string, ContentReference>> {
+    if (this.#contentStore === undefined || this.#contentStorageMode === "d1") {
+      return new Map();
+    }
+
+    const pendingByPublicId = new Map(
+      entries
+        .filter(
+          (entry) =>
+            entry.content !== null &&
+            entry.content !== undefined,
+        )
+        .map((entry) => [entry.publicId, entry] as const),
+    );
+    const stored = await mapConcurrent(
+      [...pendingByPublicId.values()],
+      6,
+      async (entry) => ({
+        publicId: entry.publicId,
+        reference: await this.#contentStore?.put(entry.content ?? ""),
+      }),
+    );
+
+    return new Map(
+      stored.flatMap(({ publicId, reference }) =>
+        reference === undefined ? [] : [[publicId, reference]],
+      ),
+    );
+  }
+
+  async #drainContentGcQueue(): Promise<void> {
+    if (this.#contentStore === undefined) {
+      return;
+    }
+
+    const rows = await this.#all<ContentKeyRow>(
+      `
+        SELECT content_key
+        FROM content_gc_queue
+        WHERE queued_at <= ?
+        ORDER BY queued_at ASC, content_key ASC
+        LIMIT 50
+      `,
+      [nowSeconds() - CONTENT_GC_GRACE_SECONDS],
+    );
+    if (rows.length === 0) {
+      return;
+    }
+
+    await mapConcurrent(
+      rows,
+      6,
+      (row) => this.#contentStore?.delete(row.content_key) ?? Promise.resolve(),
+    );
+    await this.#run(
+      `DELETE FROM content_gc_queue WHERE content_key IN (${placeholders(rows.length)})`,
+      rows.map((row) => row.content_key),
+    );
+  }
+
+  async #loadExternalContent(
+    rows: readonly EntryRow[],
+  ): Promise<Map<string, string>> {
+    if (this.#contentStore === undefined || this.#contentStorageMode === "d1") {
+      return new Map();
+    }
+
+    const keys = [
+      ...new Set(
+        rows.flatMap((row) =>
+          row.content_key === null ? [] : [row.content_key],
+        ),
+      ),
+    ];
+    const objects = await mapConcurrent(keys, 6, async (key) => {
+      try {
+        return await this.#contentStore?.get(key);
+      } catch (error) {
+        console.error("Failed to load external entry content.", {
+          key,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return null;
+      }
+    });
+
+    return new Map(
+      objects.flatMap((object) =>
+        object === null || object === undefined
+          ? []
+          : [[object.key, object.content]],
+      ),
+    );
+  }
+
+  #mapHydratedEntry(
+    row: EntryRow,
+    contentByKey: ReadonlyMap<string, string>,
+  ): Entry {
+    const entry = mapEntry(row);
+    if (row.content_key !== null) {
+      entry.content = contentByKey.get(row.content_key) ?? entry.content;
+    }
+    return entry;
+  }
+
   async #first<TRow>(
     sql: string,
     params: readonly unknown[],
@@ -2063,6 +2703,7 @@ export class D1EntryStore implements EntryStore {
     const scope = this.#parseStreamScope(filter.streamId);
     const joins: string[] = [];
     const conditions: string[] = [];
+    const joinParams: unknown[] = [];
     const params: unknown[] = [];
 
     switch (scope.kind) {
@@ -2071,7 +2712,7 @@ export class D1EntryStore implements EntryStore {
         joins.push(
           "JOIN subscriptions s ON s.feed_id = i.feed_id AND s.user_id = ?",
         );
-        params.push(userId);
+        joinParams.push(userId);
         conditions.push("f.url = ?");
         params.push(scope.feedUrl);
         break;
@@ -2079,7 +2720,7 @@ export class D1EntryStore implements EntryStore {
         joins.push(
           "JOIN subscriptions s ON s.feed_id = i.feed_id AND s.user_id = ?",
         );
-        params.push(userId);
+        joinParams.push(userId);
         break;
       case "label":
         joins.push(
@@ -2089,7 +2730,7 @@ export class D1EntryStore implements EntryStore {
         joins.push(
           "JOIN labels stream_label ON stream_label.id = sl.label_id AND stream_label.user_id = ?",
         );
-        params.push(userId, userId);
+        joinParams.push(userId, userId);
         conditions.push("stream_label.name = ?");
         params.push(scope.labelName);
         break;
@@ -2097,20 +2738,20 @@ export class D1EntryStore implements EntryStore {
         joins.push(
           "JOIN subscriptions s ON s.feed_id = i.feed_id AND s.user_id = ?",
         );
-        params.push(userId);
+        joinParams.push(userId);
         break;
       case "starred":
         joins.push(
           "LEFT JOIN subscriptions s ON s.feed_id = i.feed_id AND s.user_id = ?",
         );
-        params.push(userId);
+        joinParams.push(userId);
         break;
     }
 
     joins.push(
       "LEFT JOIN item_states st ON st.item_id = i.id AND st.user_id = ?",
     );
-    params.push(userId);
+    joinParams.push(userId);
 
     if (scope.kind === "read") {
       conditions.push(`${resolvedReadSql} = 1`);
@@ -2171,7 +2812,7 @@ export class D1EntryStore implements EntryStore {
         ORDER BY i.published_at ${orderDirection}, i.id ${orderDirection}
         LIMIT ?
       `,
-      params: [...params, filter.count + 1],
+      params: [...joinParams, ...params, filter.count + 1],
     };
   }
 

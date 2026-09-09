@@ -445,16 +445,100 @@ export class HeadrssApiClient {
   ): Promise<{
     cutoff_timestamp: number;
     deleted: number;
+    has_more: boolean;
     retention_days: number;
     skipped_starred: number;
     skipped_unread_override: number;
   }> {
-    return this.request({
-      auth: { kind: "admin", apiKey },
-      body: { retention_days: retentionDays },
-      method: "POST",
-      path: "/admin/maintenance/purge",
-    });
+    let cutoffTimestamp: number | undefined;
+    let deleted = 0;
+    let skippedStarred = 0;
+    let skippedUnreadOverride = 0;
+
+    for (;;) {
+      const page = await this.request<{
+        cutoff_timestamp: number;
+        deleted: number;
+        has_more: boolean;
+        retention_days: number;
+        skipped_starred: number;
+        skipped_unread_override: number;
+      }>({
+        auth: { kind: "admin", apiKey },
+        body: {
+          cutoff_timestamp: cutoffTimestamp,
+          retention_days: retentionDays,
+        },
+        method: "POST",
+        path: "/admin/maintenance/purge",
+      });
+
+      cutoffTimestamp = page.cutoff_timestamp;
+      deleted += page.deleted;
+      skippedStarred = page.skipped_starred;
+      skippedUnreadOverride = page.skipped_unread_override;
+
+      if (!page.has_more) {
+        return {
+          cutoff_timestamp: cutoffTimestamp,
+          deleted,
+          has_more: false,
+          retention_days: retentionDays,
+          skipped_starred: skippedStarred,
+          skipped_unread_override: skippedUnreadOverride,
+        };
+      }
+    }
+  }
+
+  async backfillExternalContent(
+    apiKey: string,
+  ): Promise<{ processed: number }> {
+    return this.runPagedMaintenance(
+      apiKey,
+      "/admin/maintenance/content/backfill",
+    );
+  }
+
+  async compactExternalContent(apiKey: string): Promise<{ processed: number }> {
+    return this.runPagedMaintenance(
+      apiKey,
+      "/admin/maintenance/content/compact",
+    );
+  }
+
+  async deduplicateSubscription(
+    apiKey: string,
+    subscriptionId: number,
+  ): Promise<{
+    processed: number;
+    unmatched: number;
+    subscription_removed: boolean;
+  }> {
+    let processed = 0;
+
+    for (;;) {
+      const page = await this.request<{
+        processed: number;
+        has_more: boolean;
+        unmatched: number;
+        subscription_removed: boolean;
+      }>({
+        auth: { kind: "admin", apiKey },
+        body: { subscription_id: subscriptionId },
+        method: "POST",
+        path: "/admin/maintenance/subscriptions/deduplicate",
+      });
+      processed += page.processed;
+
+      if (!page.has_more) {
+        return {
+          processed,
+          unmatched: page.unmatched,
+          subscription_removed: page.subscription_removed,
+        };
+      }
+    }
   }
 
   async ingestItems(
@@ -482,6 +566,30 @@ export class HeadrssApiClient {
       method: "PUT",
       path: `/ingest/feeds/${feedId}`,
     });
+  }
+
+  private async runPagedMaintenance(
+    apiKey: string,
+    path: string,
+  ): Promise<{ processed: number }> {
+    let processed = 0;
+
+    for (;;) {
+      const page = await this.request<{
+        processed: number;
+        has_more: boolean;
+      }>({
+        auth: { kind: "admin", apiKey },
+        body: {},
+        method: "POST",
+        path,
+      });
+      processed += page.processed;
+
+      if (!page.has_more) {
+        return { processed };
+      }
+    }
   }
 
   private async listAllPages<T>(input: {

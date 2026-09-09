@@ -2,14 +2,15 @@
 
 ## Overview
 
-HeadRSS stores all persistent state in a single Cloudflare D1 (SQLite) database.
-The schema comprises 11 tables covering users, authentication, feeds, subscriptions,
-items, read/star state, labels, feed credentials, and rate limiting. All timestamps
+HeadRSS stores metadata and sync state in Cloudflare D1 (SQLite), with article
+bodies optionally stored in R2. The D1 schema comprises 14 tables covering users,
+authentication, feeds, subscriptions, items, read/star state, labels, external
+content references, feed credentials, and rate limiting. All timestamps
 are stored as UNIX seconds (INTEGER). Foreign keys are enforced (`PRAGMA foreign_keys = ON`).
 Understanding this schema is important because it drives the read model, sync behavior,
 and retention rules that underpin the entire system.
 
-Source: [`packages/adapter/d1/src/migrations/0001_init.sql`](../packages/adapter/d1/src/migrations/0001_init.sql)
+Source: [`packages/adapter/d1/src/migrations/`](../packages/adapter/d1/src/migrations/)
 
 ## Entity Relationships
 
@@ -26,6 +27,8 @@ erDiagram
     subscriptions }o--o{ labels : "subscription_labels"
     items }o--o{ labels : "item_labels (per-user)"
     items ||--o{ item_states : "per-user overrides"
+    subscriptions ||--|| subscription_stats : "materialized unread count"
+    items }o--o| content_blobs : "references R2 body"
 ```
 
 | Table | What it represents |
@@ -39,6 +42,9 @@ erDiagram
 | **item_labels** | Join table assigning labels to items (per-user tags). |
 | **items** | Individual feed entries, belonging to a feed. |
 | **item_states** | Sparse per-user read/star overrides against the read cursor. Most items have no row here. |
+| **subscription_stats** | Materialized unread count and newest unread timestamp per subscription. |
+| **content_blobs** | Reference counts and metadata for content-addressed R2 objects. |
+| **content_gc_queue** | Retryable queue of unreferenced R2 keys awaiting deletion. |
 | **feed_credentials** | Encrypted auth credentials for fetching protected feeds. At most one per feed. |
 | **rate_limits** | Per-IP authentication rate limiting counters (standalone, not linked to other tables). |
 
@@ -148,6 +154,9 @@ and a `(feed_id, guid)` uniqueness constraint for deduplication at ingest.
 | `author`       | TEXT    |                                                |                                |
 | `content`      | TEXT    |                                                | Hard cap: 512 KB               |
 | `summary`      | TEXT    |                                                | Hard cap: 4 KB                 |
+| `content_key`  | TEXT    |                                                | SHA-256 R2 object key          |
+| `content_format` | TEXT  |                                                | MIME type of external content  |
+| `content_length` | INTEGER |                                              | UTF-8 byte length              |
 | `published_at` | INTEGER | NOT NULL                                       | UNIX seconds                   |
 | `crawl_time_ms`| INTEGER |                                                | Fetch duration in milliseconds |
 | `created_at`   | INTEGER | NOT NULL                                       | UNIX seconds                   |
@@ -197,6 +206,17 @@ feed URLs.
 | `auth_type`              | TEXT    | NOT NULL                                       | `basic`, `bearer`, or `custom`           |
 | `credentials_encrypted`  | BLOB    | NOT NULL                                       | AES-GCM encrypted with `CREDENTIAL_KEY` |
 | `created_at`             | INTEGER | NOT NULL                                       | UNIX seconds                             |
+
+### subscription_stats and external content
+
+`subscription_stats` stores `unread_count` and `newest_published_at` for each
+subscription. Database triggers update it when items, read overrides, or the read
+cursor change. The admin recount endpoint can repair all materialized values.
+
+`content_blobs` tracks the R2 key, MIME type, byte length, and item reference
+count for each content-addressed body. When the final item reference is deleted,
+the key moves to `content_gc_queue`; a later maintenance operation deletes it
+from R2 and then acknowledges the queue row.
 
 ### rate_limits
 

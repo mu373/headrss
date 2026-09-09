@@ -23,6 +23,8 @@
       "@headrss/core/*": ["./packages/core/src/*"],
       "@headrss/adapter-d1": ["./packages/adapter/d1/src/index.ts"],
       "@headrss/adapter-d1/*": ["./packages/adapter/d1/src/*"],
+      "@headrss/adapter-r2": ["./packages/adapter/r2/src/index.ts"],
+      "@headrss/adapter-r2/*": ["./packages/adapter/r2/src/*"],
       "@headrss/adapter-greader": ["./packages/adapter/greader/src/index.ts"],
       "@headrss/adapter-greader/*": ["./packages/adapter/greader/src/*"],
       "@headrss/adapter-api": ["./packages/adapter/api/src/index.ts"],

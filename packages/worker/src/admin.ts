@@ -14,6 +14,7 @@ import {
   MAX_OPML_FEEDS,
   OPML_BATCH_SIZE,
   OpmlParseError,
+  PURGE_BATCH_SIZE,
   parseOpml,
   RATE_LIMIT_WINDOW_SECONDS,
 } from "@headrss/core";
@@ -149,6 +150,32 @@ const recountSchema = z
   .strict()
   .default({});
 
+const contentBackfillSchema = z
+  .object({
+    batch_size: z.coerce.number().int().min(1).max(20).default(10),
+  })
+  .strict()
+  .default({ batch_size: 10 });
+
+const contentCompactSchema = z
+  .object({
+    batch_size: z.coerce
+      .number()
+      .int()
+      .min(1)
+      .max(PURGE_BATCH_SIZE)
+      .default(PURGE_BATCH_SIZE),
+  })
+  .strict()
+  .default({ batch_size: PURGE_BATCH_SIZE });
+
+const duplicateSubscriptionSchema = z
+  .object({
+    subscription_id: z.coerce.number().int().positive(),
+    batch_size: z.coerce.number().int().min(1).max(10).default(10),
+  })
+  .strict();
+
 const purgeSchema = z
   .object({
     retention_days: z.coerce
@@ -156,9 +183,19 @@ const purgeSchema = z
       .int()
       .positive()
       .default(DEFAULT_RETENTION_DAYS),
+    cutoff_timestamp: z.coerce.number().int().positive().optional(),
+    batch_size: z.coerce
+      .number()
+      .int()
+      .min(1)
+      .max(PURGE_BATCH_SIZE)
+      .default(PURGE_BATCH_SIZE),
   })
   .strict()
-  .default({ retention_days: DEFAULT_RETENTION_DAYS });
+  .default({
+    retention_days: DEFAULT_RETENTION_DAYS,
+    batch_size: PURGE_BATCH_SIZE,
+  });
 
 const opmlImportSchema = z
   .object({
@@ -727,19 +764,56 @@ export const adminRoutes = (
     });
   });
 
+  app.post("/maintenance/content/backfill", async (c) => {
+    const body = await readOptionalJsonBody(c, contentBackfillSchema);
+    const result = await store.backfillExternalContent(body.batch_size);
+    return c.json({
+      processed: result.processed,
+      has_more: result.hasMore,
+    });
+  });
+
+  app.post("/maintenance/content/compact", async (c) => {
+    const body = await readOptionalJsonBody(c, contentCompactSchema);
+    const result = await store.compactExternalContent(body.batch_size);
+    return c.json({
+      processed: result.processed,
+      has_more: result.hasMore,
+    });
+  });
+
+  app.post("/maintenance/subscriptions/deduplicate", async (c) => {
+    const body = await readJsonBody(c, duplicateSubscriptionSchema);
+    const result = await store.migrateDuplicateSubscription(
+      body.subscription_id,
+      body.batch_size,
+    );
+    return c.json({
+      processed: result.processed,
+      has_more: result.hasMore,
+      unmatched: result.unmatched,
+      subscription_removed: result.subscriptionRemoved,
+    });
+  });
+
   app.post("/maintenance/purge", async (c) => {
     const body = await readOptionalJsonBody(c, purgeSchema);
     const now = nowSeconds();
-    const cutoffTimestamp = now - body.retention_days * 24 * 60 * 60;
-    const result = await store.purgeItemsOlderThan(cutoffTimestamp);
-    const deletedRateLimits = await store.deleteExpiredRateLimits(
-      now - RATE_LIMIT_WINDOW_SECONDS,
+    const cutoffTimestamp =
+      body.cutoff_timestamp ?? now - body.retention_days * 24 * 60 * 60;
+    const result = await store.purgeItemsOlderThan(
+      cutoffTimestamp,
+      body.batch_size,
     );
+    const deletedRateLimits = result.hasMore
+      ? 0
+      : await store.deleteExpiredRateLimits(now - RATE_LIMIT_WINDOW_SECONDS);
 
     return c.json({
       retention_days: body.retention_days,
       cutoff_timestamp: cutoffTimestamp,
       deleted: result.deleted,
+      has_more: result.hasMore,
       skipped_starred: result.skippedStarred,
       skipped_unread_override: result.skippedUnreadOverride,
       deleted_rate_limits: deletedRateLimits,

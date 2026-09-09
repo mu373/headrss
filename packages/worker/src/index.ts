@@ -1,6 +1,7 @@
 import { nativeApiAdapter } from "@headrss/adapter-api";
 import { D1CredentialStore, D1EntryStore } from "@headrss/adapter-d1";
 import { greaderAdapter } from "@headrss/adapter-greader";
+import { R2ContentStore } from "@headrss/adapter-r2";
 import { VERSION } from "@headrss/core";
 import { swaggerUI } from "@hono/swagger-ui";
 import { Hono } from "hono";
@@ -81,7 +82,16 @@ const resolveOpenApiDocument = (app: unknown): Record<string, unknown> => {
 };
 
 export const createWorkerApp = (env: AppEnv["Bindings"]): Hono<AppEnv> => {
-  const store = new D1EntryStore(env.DB);
+  const contentStore =
+    env.CONTENT_BUCKET === undefined
+      ? undefined
+      : new R2ContentStore(env.CONTENT_BUCKET);
+  const contentStorageMode =
+    env.CONTENT_STORAGE_MODE ?? (contentStore === undefined ? "d1" : "dual");
+  const store = new D1EntryStore(env.DB, {
+    contentStorageMode,
+    ...(contentStore === undefined ? {} : { contentStore }),
+  });
   const credentialStore = new D1CredentialStore(env.DB, env.CREDENTIAL_KEY);
   const clientAuth = new LocalAuthProvider(store);
   const tokenSigner = new HmacTokenSigner(env.TOKEN_KEY);

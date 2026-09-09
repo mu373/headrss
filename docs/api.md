@@ -819,6 +819,9 @@ These endpoints handle periodic housekeeping tasks such as purging old entries a
 |---|---|---|
 | POST | `/maintenance/purge` | Purge old entries |
 | POST | `/maintenance/recount` | Recompute unread counts |
+| POST | `/maintenance/content/backfill` | Copy legacy D1 bodies to R2 |
+| POST | `/maintenance/content/compact` | Remove externally stored body copies from D1 |
+| POST | `/maintenance/subscriptions/deduplicate` | Merge and remove an overlapping subscription |
 
 **Purge request (optional body):**
 
@@ -837,11 +840,16 @@ Defaults to 90 days if omitted. Starred entries are preserved regardless of age.
   "retention_days": 90,
   "cutoff_timestamp": 1692000000,
   "deleted": 150,
+  "has_more": true,
   "skipped_starred": 3,
   "skipped_unread_override": 5,
   "deleted_rate_limits": 2
 }
 ```
+
+Purge processes at most one bounded page per request. Call it again with the
+returned `cutoff_timestamp` while `has_more` is true. The CLI does this
+automatically.
 
 **Recount request (optional body):**
 
@@ -850,6 +858,12 @@ Defaults to 90 days if omitted. Starred entries are preserved regardless of age.
   "user_id": 1
 }
 ```
+
+Content backfill and compaction return `{ "processed": number, "has_more":
+boolean }` and are also paged automatically by the CLI. Deduplication accepts a
+`subscription_id`; it migrates state and labels only when each source article has
+a matching URL or GUID in another subscribed feed. An `unmatched` value greater
+than zero prevents subscription removal.
 
 If `user_id` is omitted, recounts for all users.
 

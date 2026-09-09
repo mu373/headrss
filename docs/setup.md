@@ -64,6 +64,37 @@ npx wrangler d1 migrations apply headrss --remote
 
 The migration files live in `packages/adapter/d1/src/migrations/`. The `wrangler.toml` points to them via `migrations_dir`.
 
+### Create the article-content bucket
+
+```bash
+cd packages/worker
+npx wrangler r2 bucket create headrss-content
+```
+
+Add the R2 binding and start in rollback-safe dual mode:
+
+```toml
+[[r2_buckets]]
+binding = "CONTENT_BUCKET"
+bucket_name = "headrss-content"
+
+[vars]
+CONTENT_STORAGE_MODE = "dual"
+```
+
+For an existing installation, deploy in `dual` mode and run:
+
+```bash
+headrss admin content backfill
+```
+
+After verifying full article bodies in a client, change the mode to `r2`, deploy,
+and remove the verified legacy copies from D1:
+
+```bash
+headrss admin content compact
+```
+
 ### Set Worker Secrets
 
 HeadRSS requires five secrets. Generate cryptographically random values for each:

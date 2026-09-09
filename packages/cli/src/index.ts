@@ -12,6 +12,7 @@ loadEnvFile();
 import { VERSION } from "@headrss/core";
 import { Command } from "commander";
 import { HeadrssApiClient } from "./api-client.js";
+import { registerAdminContentCommands } from "./commands/admin/content.js";
 import { registerAdminFeedCommands } from "./commands/admin/feed.js";
 import { registerAdminOpmlCommands } from "./commands/admin/opml.js";
 import { registerAdminPasswordCommands } from "./commands/admin/password.js";
@@ -47,6 +48,7 @@ registerFolderCommands(program, client);
 registerFeedCommands(program, client);
 
 const admin = program.command("admin").description("Admin API commands");
+registerAdminContentCommands(admin, client);
 registerAdminUserCommands(admin, client);
 registerAdminPasswordCommands(admin, client);
 registerAdminFeedCommands(admin, client);
