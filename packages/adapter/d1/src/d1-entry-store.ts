@@ -2701,6 +2701,8 @@ export class D1EntryStore implements EntryStore {
     selectClause: string,
   ): { sql: string; params: unknown[] } {
     const scope = this.#parseStreamScope(filter.streamId);
+    const scanItemsInPublishedOrder =
+      scope.kind === "reading-list" || scope.kind === "read";
     const joins: string[] = [];
     const conditions: string[] = [];
     const joinParams: unknown[] = [];
@@ -2717,10 +2719,14 @@ export class D1EntryStore implements EntryStore {
         params.push(scope.feedUrl);
         break;
       case "reading-list":
-        joins.push(
-          "JOIN subscriptions s ON s.feed_id = i.feed_id AND s.user_id = ?",
-        );
-        joinParams.push(userId);
+        // Keep items as the outer loop so SQLite can stop the global stream
+        // scan as soon as the requested page is full. Without CROSS JOIN,
+        // D1 may start from subscriptions, scan every subscribed feed, and
+        // sort all matching items again for every continuation page.
+        joins.push("CROSS JOIN subscriptions s");
+        conditions.push("s.feed_id = i.feed_id");
+        conditions.push("s.user_id = ?");
+        params.push(userId);
         break;
       case "label":
         joins.push(
@@ -2735,10 +2741,10 @@ export class D1EntryStore implements EntryStore {
         params.push(scope.labelName);
         break;
       case "read":
-        joins.push(
-          "JOIN subscriptions s ON s.feed_id = i.feed_id AND s.user_id = ?",
-        );
-        joinParams.push(userId);
+        joins.push("CROSS JOIN subscriptions s");
+        conditions.push("s.feed_id = i.feed_id");
+        conditions.push("s.user_id = ?");
+        params.push(userId);
         break;
       case "starred":
         joins.push(
@@ -2806,7 +2812,7 @@ export class D1EntryStore implements EntryStore {
     return {
       sql: `
         ${selectClause}
-        FROM items i
+        FROM items i${scanItemsInPublishedOrder ? " INDEXED BY idx_items_published" : ""}
         ${joins.join("\n")}
         ${whereClause}
         ORDER BY i.published_at ${orderDirection}, i.id ${orderDirection}
